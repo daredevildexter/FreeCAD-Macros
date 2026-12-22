@@ -1,0 +1,570 @@
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 daredevildexter
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+#
+# -*- coding: utf-8 -*-
+# ---------------------------------------------------------------------------
+#  Core_Cavity_Extraction_Tool.FCMacro
+#
+#  Splits the faces of a solid / sheet body into two sheet bodies:
+#     - Core_Side_Surfaces   (light blue)
+#     - Cavity_Side_Surfaces (magenta)
+#
+#  Method: draft-angle analysis against the tool draw direction.
+#     DRAW DIRECTION = direction in which the CAVITY half moves away from the
+#     part when the tool opens (i.e. it points from the part toward the
+#     cavity side).  Reverse it and the two result sheets swap.
+#
+#     For every face, the surface normal is sampled over the face. The
+#     component along the draw direction decides the side:
+#        normal . draw  >  +tol   -> positive draft -> CAVITY side
+#        normal . draw  <  -tol   -> negative draft -> CORE side
+#     A face that has samples of both signs (e.g. a radius that goes from
+#     negative to positive draft) is copied to BOTH sheets.
+#     Faces with ~zero draft everywhere (vertical walls) are copied to both
+#     sheets by default (can be switched off).
+#
+#  Usage:
+#     1. Select the solid / sheet body in the 3D view or tree and click
+#        "Use Selected Object(s)".
+#     2. Set the draw direction: press a preset (+X ... -Z), type a vector,
+#        or select a planar face / cylindrical face / linear edge and
+#        click "From Selected Face / Edge / Line / Axis".  Use "Reverse" if needed.
+#     3. Click "Extract Core / Cavity".
+#
+#  Note for sheet bodies: face normals are taken as they are, so the faces
+#  of the input sheet should have consistent (outward) orientation.
+# ---------------------------------------------------------------------------
+
+import math
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+from PySide import QtCore, QtGui
+try:
+    from PySide import QtWidgets
+except ImportError:
+    QtWidgets = QtGui
+
+CORE_COLOR = (0.50, 0.80, 1.00)     # light blue
+CAVITY_COLOR = (1.00, 0.00, 1.00)   # magenta
+CORE_NAME = "Core_Side_Surfaces"
+CAVITY_NAME = "Cavity_Side_Surfaces"
+
+
+# ----------------------------------------------------------------------------
+#  Geometry helpers
+# ----------------------------------------------------------------------------
+def get_global_shape(obj):
+    """Return a copy of the object's shape in global coordinates (or None)."""
+    shp = None
+    try:
+        shp = obj.Shape.copy()
+        if shp.isNull():
+            shp = None
+    except Exception:
+        shp = None
+    if shp is None:
+        try:
+            shp = Part.getShape(obj)
+            if shp is None or shp.isNull():
+                return None
+            shp = shp.copy()
+        except Exception:
+            return None
+    else:
+        try:
+            shp.Placement = obj.getGlobalPlacement()
+        except Exception:
+            pass
+    if not shp.Faces:
+        return None
+    return shp
+
+
+def iter_face_normals(face, n):
+    """Yield (unit) outward face normals sampled over the face."""
+    surf = face.Surface
+    u0, u1, v0, v1 = face.ParameterRange
+
+    # Planar face: one normal is enough
+    if getattr(surf, "TypeId", "") == "Part::GeomPlane":
+        try:
+            yield face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        except Exception:
+            pass
+        return
+
+    # 1) Boundary vertices (catches tangent ends of fillets etc.)
+    for v in face.Vertexes:
+        try:
+            u, w = surf.parameter(v.Point)
+            yield face.normalAt(u, w)
+        except Exception:
+            continue
+
+    # 2) UV grid inside the face domain
+    has_domain = hasattr(face, "isPartOfDomain")
+    for i in range(n + 1):
+        u = u0 + (u1 - u0) * i / float(n)
+        for j in range(n + 1):
+            w = v0 + (v1 - v0) * j / float(n)
+            try:
+                if has_domain and not face.isPartOfDomain(u, w):
+                    continue
+                yield face.normalAt(u, w)
+            except Exception:
+                continue
+
+
+def classify_face(face, d, eps, n):
+    """Return (has_positive, has_negative) draft samples for the face."""
+    has_pos = False
+    has_neg = False
+    for nv in iter_face_normals(face, n):
+        s = nv.dot(d)
+        if s > eps:
+            has_pos = True
+        elif s < -eps:
+            has_neg = True
+        if has_pos and has_neg:
+            break
+    return has_pos, has_neg
+
+
+def make_sheet(faces, name, color, doc):
+    """Build a sheet body (shell) from faces and add it to the document."""
+    shell = None
+    try:
+        shell = Part.makeShell(faces)
+        if shell.isNull() or not shell.Faces:
+            shell = None
+    except Exception:
+        shell = None
+    if shell is None:
+        shell = Part.makeCompound(faces)
+
+    feat = doc.addObject("Part::Feature", name)
+    feat.Shape = shell
+    feat.Label = name
+    try:
+        vo = feat.ViewObject
+        vo.ShapeColor = color
+        try:
+            vo.LineColor = tuple(c * 0.5 for c in color)
+        except Exception:
+            pass
+        try:
+            vo.Lighting = "Two side"
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return feat
+
+
+# ----------------------------------------------------------------------------
+#  Dialog
+# ----------------------------------------------------------------------------
+class CoreCavityDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+        super(CoreCavityDialog, self).__init__(parent)
+        self.setWindowTitle("Core / Cavity Extraction Tool")
+        try:
+            self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
+        except Exception:
+            pass
+        self.setModal(False)
+        self.objs = []
+        self._build_ui()
+        self._grab_initial_selection()
+
+    # ---------------------------------------------------------------- UI --
+    def _build_ui(self):
+        lay = QtWidgets.QVBoxLayout(self)
+
+        # Step 1
+        g1 = QtWidgets.QGroupBox("Step 1 - Object (solid or sheet body)")
+        l1 = QtWidgets.QVBoxLayout(g1)
+        self.lbl_obj = QtWidgets.QLabel("<i>No object selected</i>")
+        self.lbl_obj.setWordWrap(True)
+        btn_obj = QtWidgets.QPushButton("Use Selected Object(s)")
+        btn_obj.clicked.connect(self.on_use_object)
+        l1.addWidget(self.lbl_obj)
+        l1.addWidget(btn_obj)
+        lay.addWidget(g1)
+
+        # Step 2
+        g2 = QtWidgets.QGroupBox("Step 2 - Tool draw direction")
+        l2 = QtWidgets.QVBoxLayout(g2)
+        hint = QtWidgets.QLabel(
+            "Direction in which the CAVITY half moves away from the part "
+            "(points toward the cavity side).")
+        hint.setWordWrap(True)
+        l2.addWidget(hint)
+
+        row = QtWidgets.QHBoxLayout()
+        for text, vec in (("+X", (1, 0, 0)), ("-X", (-1, 0, 0)),
+                          ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)),
+                          ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1))):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda checked=False, v=vec: self.set_direction(*v))
+            row.addWidget(b)
+        l2.addLayout(row)
+
+        vrow = QtWidgets.QHBoxLayout()
+        self.spin = []
+        for lbl, val in (("X", 0.0), ("Y", 0.0), ("Z", 1.0)):
+            vrow.addWidget(QtWidgets.QLabel(lbl))
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setRange(-1000.0, 1000.0)
+            sp.setDecimals(4)
+            sp.setSingleStep(0.1)
+            sp.setValue(val)
+            sp.valueChanged.connect(self.update_dir_label)
+            vrow.addWidget(sp)
+            self.spin.append(sp)
+        l2.addLayout(vrow)
+
+        brow = QtWidgets.QHBoxLayout()
+        b_sel = QtWidgets.QPushButton("From Selected Face / Edge / Line / Axis")
+        b_sel.clicked.connect(self.on_dir_from_selection)
+        b_rev = QtWidgets.QPushButton("Reverse")
+        b_rev.clicked.connect(self.on_reverse)
+        brow.addWidget(b_sel)
+        brow.addWidget(b_rev)
+        l2.addLayout(brow)
+
+        self.lbl_dir = QtWidgets.QLabel("")
+        l2.addWidget(self.lbl_dir)
+        lay.addWidget(g2)
+
+        # Options
+        g3 = QtWidgets.QGroupBox("Options")
+        f3 = QtWidgets.QFormLayout(g3)
+        self.sp_tol = QtWidgets.QDoubleSpinBox()
+        self.sp_tol.setRange(0.0, 10.0)
+        self.sp_tol.setDecimals(3)
+        self.sp_tol.setSingleStep(0.01)
+        self.sp_tol.setValue(0.01)
+        self.sp_tol.setSuffix(" deg")
+        f3.addRow("Zero-draft tolerance:", self.sp_tol)
+        self.sp_n = QtWidgets.QSpinBox()
+        self.sp_n.setRange(3, 60)
+        self.sp_n.setValue(15)
+        f3.addRow("Samples per face (UV grid):", self.sp_n)
+        self.chk_vert = QtWidgets.QCheckBox("Copy zero-draft (vertical) faces to both sheets")
+        self.chk_vert.setChecked(True)
+        f3.addRow(self.chk_vert)
+        self.chk_hide = QtWidgets.QCheckBox("Hide source object(s) after extraction")
+        self.chk_hide.setChecked(True)
+        f3.addRow(self.chk_hide)
+        lay.addWidget(g3)
+
+        # Run / close
+        self.lbl_status = QtWidgets.QLabel("")
+        self.lbl_status.setWordWrap(True)
+        lay.addWidget(self.lbl_status)
+
+        brow2 = QtWidgets.QHBoxLayout()
+        b_run = QtWidgets.QPushButton("Extract Core / Cavity")
+        b_run.setDefault(True)
+        b_run.clicked.connect(self.on_run)
+        b_close = QtWidgets.QPushButton("Close")
+        b_close.clicked.connect(self.close)
+        brow2.addWidget(b_run)
+        brow2.addWidget(b_close)
+        lay.addLayout(brow2)
+
+        self.update_dir_label()
+        self.setMinimumWidth(380)
+
+    # ------------------------------------------------------- selection ----
+    def _grab_initial_selection(self):
+        try:
+            if Gui.Selection.getSelectionEx():
+                self.on_use_object(silent=True)
+        except Exception:
+            pass
+
+    def on_use_object(self, checked=False, silent=False):
+        sels = Gui.Selection.getSelectionEx()
+        objs = []
+        for s in sels:
+            o = s.Object
+            if o not in objs and get_global_shape(o) is not None:
+                objs.append(o)
+        if not objs:
+            if not silent:
+                QtWidgets.QMessageBox.warning(
+                    self, "Core / Cavity Extraction",
+                    "Please select a solid or sheet body (an object with faces) "
+                    "in the 3D view or the tree first.")
+            return
+        self.objs = objs
+        self.lbl_obj.setText("<b>" + ", ".join(o.Label for o in objs) + "</b>")
+        self.lbl_status.setText("")
+
+    # -------------------------------------------------------- direction ---
+    def set_direction(self, x, y, z):
+        for sp, val in zip(self.spin, (x, y, z)):
+            sp.blockSignals(True)
+            sp.setValue(val)
+            sp.blockSignals(False)
+        self.update_dir_label()
+
+    def get_direction(self):
+        d = App.Vector(*(sp.value() for sp in self.spin))
+        if d.Length < 1e-9:
+            return None
+        d.normalize()
+        return d
+
+    def update_dir_label(self, *args):
+        d = self.get_direction()
+        if d is None:
+            self.lbl_dir.setText("<span style='color:red'>Direction vector is zero!</span>")
+        else:
+            self.lbl_dir.setText("Normalized draw direction: (%.4f, %.4f, %.4f)" % (d.x, d.y, d.z))
+
+    def on_reverse(self):
+        self.set_direction(*(-sp.value() for sp in self.spin))
+
+    @staticmethod
+    def _dir_from_shape(sub):
+        """Direction from a Face / Edge / Wire shape (global coordinates)."""
+        st = sub.ShapeType
+        if st == "Face":
+            surf = sub.Surface
+            if getattr(surf, "TypeId", "") != "Part::GeomPlane" and hasattr(surf, "Axis"):
+                return App.Vector(surf.Axis)
+            u0, u1, v0, v1 = sub.ParameterRange
+            return sub.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        if st == "Edge":
+            c = sub.Curve
+            if hasattr(c, "Axis"):                    # circle / ellipse -> its axis
+                return App.Vector(c.Axis)
+            tid = getattr(c, "TypeId", "")
+            if "Line" in tid:                         # straight line
+                return sub.tangentAt(sub.FirstParameter)
+            # any other curve: chord from start point to end point
+            p0 = sub.valueAt(sub.FirstParameter)
+            p1 = sub.valueAt(sub.LastParameter)
+            chord = p1 - p0
+            if chord.Length > 1e-9:
+                return chord
+            return sub.tangentAt(sub.FirstParameter)
+        return None
+
+    def on_dir_from_selection(self):
+        """Direction from: face, edge, line/curve object, sketch line/axis,
+        datum line or origin axis (X/Y/Z_Axis)."""
+        d = None
+        for s in Gui.Selection.getSelectionEx():
+            obj = s.Object
+            subs = list(s.SubObjects)
+            names = list(s.SubElementNames)
+
+            # 1) Sub-elements (face / edge / sketch axis)
+            for i, sub in enumerate(subs):
+                name = names[i] if i < len(names) else ""
+                try:
+                    if name.endswith("H_Axis") or name.endswith("V_Axis"):
+                        rot = obj.getGlobalPlacement().Rotation
+                        local = App.Vector(1, 0, 0) if name.endswith("H_Axis") else App.Vector(0, 1, 0)
+                        d = rot.multVec(local)
+                    else:
+                        d = self._dir_from_shape(sub)
+                except Exception:
+                    d = None
+                if d is not None and d.Length > 1e-9:
+                    break
+                d = None
+            if d is not None:
+                break
+
+            # 2) Whole object selected: origin axis, datum line, line / curve object
+            try:
+                if obj.isDerivedFrom("App::Line"):    # origin axis (local X axis)
+                    d = obj.getGlobalPlacement().Rotation.multVec(App.Vector(1, 0, 0))
+                elif hasattr(obj, "Shape") and not obj.Shape.isNull():
+                    shp = obj.Shape.copy()
+                    try:
+                        shp.Placement = obj.getGlobalPlacement()
+                    except Exception:
+                        pass
+                    edges = shp.Edges
+                    if edges:
+                        # prefer a straight edge, otherwise the first edge
+                        pick = edges[0]
+                        for e in edges:
+                            if "Line" in getattr(e.Curve, "TypeId", ""):
+                                pick = e
+                                break
+                        if len(edges) > 1 and pick is edges[0] and "Line" not in getattr(pick.Curve, "TypeId", ""):
+                            # several non-straight edges: use chord of the whole shape
+                            p0 = edges[0].valueAt(edges[0].FirstParameter)
+                            p1 = edges[-1].valueAt(edges[-1].LastParameter)
+                            d = p1 - p0
+                            if d.Length < 1e-9:
+                                d = self._dir_from_shape(pick)
+                        else:
+                            d = self._dir_from_shape(pick)
+            except Exception:
+                d = None
+            if d is not None and d.Length > 1e-9:
+                break
+            d = None
+
+        if d is None or d.Length < 1e-9:
+            QtWidgets.QMessageBox.warning(
+                self, "Core / Cavity Extraction",
+                "Select one of the following in the 3D view / tree first:\n"
+                " - a planar face (its normal) or a cylindrical/conical face (its axis)\n"
+                " - a linear or circular edge\n"
+                " - a line / curve object (Part Line, Draft Line, datum line, sketch...)\n"
+                " - an origin axis (X_Axis, Y_Axis, Z_Axis) or a sketch H/V axis")
+            return
+        d.normalize()
+        self.set_direction(d.x, d.y, d.z)
+        self.lbl_status.setText("Direction taken from selection. Use 'Reverse' if it points "
+                                "toward the core side instead of the cavity side.")
+
+    # -------------------------------------------------------------- run ---
+    def on_run(self):
+        # validate objects still exist
+        valid = []
+        for o in self.objs:
+            try:
+                _ = o.Name
+                valid.append(o)
+            except Exception:
+                pass
+        self.objs = valid
+        if not self.objs:
+            QtWidgets.QMessageBox.warning(self, "Core / Cavity Extraction",
+                                          "Step 1: please select an object and click "
+                                          "'Use Selected Object(s)'.")
+            return
+        d = self.get_direction()
+        if d is None:
+            QtWidgets.QMessageBox.warning(self, "Core / Cavity Extraction",
+                                          "Step 2: the draw direction is a zero vector.")
+            return
+
+        eps = math.sin(math.radians(self.sp_tol.value()))
+        n = self.sp_n.value()
+        with_vertical = self.chk_vert.isChecked()
+
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        except Exception:
+            pass
+
+        doc = self.objs[0].Document
+        doc.openTransaction("Core Cavity Extraction")
+        try:
+            core_faces, cav_faces = [], []
+            n_core = n_cav = n_both = n_vert = 0
+
+            for o in self.objs:
+                shp = get_global_shape(o)
+                if shp is None:
+                    continue
+                for f in shp.Faces:
+                    pos, neg = classify_face(f, d, eps, n)
+                    if pos and neg:
+                        core_faces.append(f)
+                        cav_faces.append(f)
+                        n_both += 1
+                    elif pos:
+                        cav_faces.append(f)
+                        n_cav += 1
+                    elif neg:
+                        core_faces.append(f)
+                        n_core += 1
+                    else:
+                        n_vert += 1
+                        if with_vertical:
+                            core_faces.append(f)
+                            cav_faces.append(f)
+
+            created = []
+            if core_faces:
+                created.append(make_sheet(core_faces, CORE_NAME, CORE_COLOR, doc))
+            if cav_faces:
+                created.append(make_sheet(cav_faces, CAVITY_NAME, CAVITY_COLOR, doc))
+
+            if self.chk_hide.isChecked() and created:
+                for o in self.objs:
+                    try:
+                        o.ViewObject.Visibility = False
+                    except Exception:
+                        pass
+
+            doc.recompute()
+            doc.commitTransaction()
+        except Exception as e:
+            doc.abortTransaction()
+            try:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+            QtWidgets.QMessageBox.critical(self, "Core / Cavity Extraction",
+                                           "Extraction failed:\n%s" % e)
+            return
+        try:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        except Exception:
+            pass
+
+        msg = ("Core only: %d | Cavity only: %d | Both (mixed draft): %d | "
+               "Zero-draft: %d%s" % (n_core, n_cav, n_both, n_vert,
+                                      " (copied to both)" if with_vertical else " (skipped)"))
+        self.lbl_status.setText(msg)
+        App.Console.PrintMessage("Core_Cavity_Extraction_Tool: " + msg + "\n")
+        if not created:
+            QtWidgets.QMessageBox.information(self, "Core / Cavity Extraction",
+                                              "No faces were found for either side.")
+        try:
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------
+#  Entry point
+# ----------------------------------------------------------------------------
+def main():
+    import __main__
+    old = getattr(__main__, "_core_cavity_dialog", None)
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+    dlg = CoreCavityDialog(Gui.getMainWindow())
+    __main__._core_cavity_dialog = dlg   # keep a reference alive
+    dlg.show()
+
+
+main()
