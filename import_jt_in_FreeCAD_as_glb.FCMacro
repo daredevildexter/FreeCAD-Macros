@@ -1,0 +1,1217 @@
+# Based on the "FerroJT" tool of jriegel
+# (https://github.com/jriegel/FerroJT)
+# Copyright (C) Jürgen Riegel (jriegel), MIT OR Apache-2.0.
+#
+# Macro requires jt2glb.exe on windows.
+# (https://github.com/daredevildexter/FreeCAD-Macros/raw/refs/heads/main/jt2glb.exe)
+#
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 daredevildexter
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+#
+# -*- coding: utf-8 -*-
+"""
+import_jt_in_FreeCAD_as_glb.FCMacro
+
+Open Siemens JT files in FreeCAD. The JT file is converted to GLB (glTF
+binary) with the FerroJT command-line converter (jt2glb) and the GLB is then
+read by this macro itself and turned into FreeCAD mesh objects.
+
+Why not FreeCAD's own glTF importer?
+  It builds an App::Part with origin, axes and planes for every node and a
+  face for every triangle. That takes minutes to hours for real assemblies
+  (and can fail). This macro reads the GLB directly and hands the triangles
+  to FreeCAD's fast mesh reader: about one second per million triangles.
+
+Flow
+  1. First run: if the converter (jt2glb.exe on Windows) is not found, the
+     macro explains where to download it and where to put it. Once it is
+     found, this step is skipped from then on. "Skip" lets you use the macro
+     for GLB files only; the converter is asked for again when you pick a JT.
+  2. Browse for a .jt file - or for an existing .glb file - choose the model
+     units and how to import it.
+  3. Press "Convert to GLB". (For a .glb file the button reads "Import GLB":
+     nothing is converted and the fast mesh import starts right away. This
+     also opens GLB files from other programs, much faster than FreeCAD's
+     own importer.)
+  4. JT files only: choose whether to keep a copy of the GLB (default folder:
+     Downloads).
+       Yes -> pick a name/location, the file is saved, then imported.
+       No  -> the GLB lives only in a temporary folder and is deleted again.
+
+Converter command used:
+    <converter> convert "<file.jt>" -o "<output.glb>"
+
+Requirements
+  * FreeCAD 1.0 or newer (uses its bundled numpy and the Mesh module).
+  * Windows: jt2glb.exe (download link is shown by the macro).
+  * Linux / macOS: build your own converter from FerroJT-CLI (the macro shows
+    the commands) and point the macro at it once.
+
+Notes
+  * JT geometry becomes triangle meshes: no B-rep, no PMI. Use FreeCAD's
+    Mesh workbench (cross-sections, measuring) on the result.
+  * The GLB made by the converter has no unit information. For a JT file the
+    macro reads the unit from the JT file (or you pick it) and scales to
+    millimetres. For a GLB file you open directly, "Automatic" means metres
+    (the glTF standard), except for GLB files made by FerroJT, where
+    millimetres are assumed. After the import the macro reports the overall
+    size - compare it with a dimension you know and re-run with another unit
+    if it is off by a fixed factor.
+"""
+
+import html
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import webbrowser
+
+import FreeCAD
+import FreeCADGui
+from PySide import QtCore, QtWidgets
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+MACRO_TITLE = "Import JT in FreeCAD as GLB"
+
+CONVERTER_DOWNLOAD_URL = (
+    "https://github.com/daredevildexter/FreeCAD-Macros/raw/refs/heads/main/jt2glb.exe"
+)
+FERROJT_REPO_URL = "https://github.com/daredevildexter/FerroJT"
+
+IS_WINDOWS = sys.platform.startswith("win")
+CONVERTER_NAMES = ["jt2glb.exe"] if IS_WINDOWS else ["jt2glb", "ferrojt"]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+
+PARAM_PATH = "User parameter:BaseApp/Preferences/Mod/ImportJTasGLB"
+
+# Models with more mesh instances than this are merged by color in "Automatic"
+# mode (thousands of separate objects make FreeCAD's tree slow).
+PART_LIMIT = 800
+# Ask before importing more triangles than this.
+LARGE_TRIANGLE_COUNT = 10000000
+
+
+# ==========================================================================
+# BEGIN CORE  (no Qt in here - this part is tested headless in FreeCAD)
+# ==========================================================================
+import numpy as np  # bundled with FreeCAD 1.0
+
+
+class GlbError(Exception):
+    """The GLB file could not be read or contains no usable geometry."""
+
+
+class ImportCancelled(Exception):
+    """The user cancelled the import."""
+
+
+# --- units ----------------------------------------------------------------
+UNIT_TO_MM = {
+    "micrometer": 0.001, "millimeter": 1.0, "centimeter": 10.0,
+    "decimeter": 100.0, "meter": 1000.0, "kilometer": 1.0e6,
+    "inch": 25.4, "foot": 304.8, "yard": 914.4, "mile": 1609344.0,
+    "mil": 0.0254,
+}
+_UNIT_ALIASES = {
+    "mm": "millimeter", "cm": "centimeter", "dm": "decimeter", "m": "meter",
+    "km": "kilometer", "in": "inch", "inches": "inch", "ft": "foot",
+    "feet": "foot", "yd": "yard", "yards": "yard", "miles": "mile",
+    "mils": "mil", "um": "micrometer",
+}
+
+
+def unit_factor(name):
+    """Millimetres per model unit for a unit name, or None if unknown."""
+    key = (name or "").strip().lower().replace("metre", "meter")
+    key = _UNIT_ALIASES.get(key, key)
+    if key not in UNIT_TO_MM and key.endswith("s"):
+        key = key[:-1]
+    return UNIT_TO_MM.get(key)
+
+
+def read_unit_from_inspect(path):
+    """Find the top-level "unit" value in the output of `converter inspect`.
+
+    The key sits at the very end of the compact JSON, so the tail is tried
+    first; the whole file is only scanned if that fails.
+    """
+    pattern = re.compile(rb'"unit"\s*:\s*"([^"]+)"')
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        fh.seek(max(0, size - 16384))
+        match = pattern.search(fh.read())
+        if match:
+            return match.group(1).decode("utf-8", "replace")
+        fh.seek(0)
+        carry = b""
+        while True:
+            chunk = fh.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            data = carry + chunk
+            match = pattern.search(data)
+            if match:
+                return match.group(1).decode("utf-8", "replace")
+            carry = data[-256:]
+    return None
+
+
+# --- GLB reading ----------------------------------------------------------
+_COMPONENT = {5120: np.int8, 5121: np.uint8, 5122: np.int16,
+              5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+_NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+def read_glb(path):
+    """Return (json_dict, binary_buffer) of a .glb file."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 20 or data[:4] != b"glTF":
+        raise GlbError("This is not a GLB file.")
+    version = struct.unpack_from("<I", data, 4)[0]
+    if version != 2:
+        raise GlbError("Unsupported glTF version %d (expected 2)." % version)
+    offset, js, buf = 12, None, None
+    view = memoryview(data)
+    while offset + 8 <= len(data):
+        length, ctype = struct.unpack_from("<II", data, offset)
+        start = offset + 8
+        if ctype == 0x4E4F534A and js is None:       # "JSON"
+            try:
+                js = json.loads(bytes(view[start:start + length]).decode("utf-8"))
+            except ValueError:
+                raise GlbError("The GLB file is damaged or incomplete.")
+        elif ctype == 0x004E4942 and buf is None:    # "BIN\0"
+            buf = view[start:start + length]
+        offset = start + ((length + 3) & ~3)
+    if js is None:
+        raise GlbError("The GLB file has no JSON chunk.")
+    if buf is None:
+        raise GlbError("The GLB file has no binary data chunk.")
+    return js, buf
+
+
+def read_glb_asset(path):
+    """Peek at the "asset" block of a GLB (reads only the JSON chunk).
+
+    Returns {} if the file cannot be read - this is only used to guess units.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(20)
+            if len(head) < 20 or head[:4] != b"glTF":
+                return {}
+            length, ctype = struct.unpack_from("<II", head, 12)
+            if ctype != 0x4E4F534A:
+                return {}
+            asset = json.loads(fh.read(length).decode("utf-8")).get("asset", {})
+            return asset if isinstance(asset, dict) else {}
+    except Exception:
+        return {}
+
+
+def read_accessor(js, buf, index):
+    """Zero-copy numpy view of a glTF accessor: (count, ncomp) or (count,)."""
+    acc = js["accessors"][index]
+    if "bufferView" not in acc or "sparse" in acc:
+        raise GlbError("Sparse or empty accessors are not supported.")
+    view = js["bufferViews"][acc["bufferView"]]
+    dtype = np.dtype(_COMPONENT[acc["componentType"]])
+    ncomp = _NCOMP[acc["type"]]
+    count = acc["count"]
+    start = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+    stride = view.get("byteStride") or dtype.itemsize * ncomp
+    arr = np.ndarray((count, ncomp), dtype=dtype, buffer=buf, offset=start,
+                     strides=(stride, dtype.itemsize))
+    return arr[:, 0] if ncomp == 1 else arr
+
+
+def _node_matrix(node):
+    if "matrix" in node:
+        return np.array(node["matrix"], dtype=np.float64).reshape(4, 4).T
+    matrix = np.eye(4)
+    x, y, z, w = node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+    norm = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    rot = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+    matrix[:3, :3] = rot * np.array(node.get("scale", [1.0, 1.0, 1.0]))
+    matrix[:3, 3] = node.get("translation", [0.0, 0.0, 0.0])
+    return matrix
+
+
+def plan_import(js):
+    """One entry per (mesh-bearing node, primitive): name, world matrix,
+    mesh/primitive index, material index and triangle count."""
+    nodes = js.get("nodes", [])
+    scenes = js.get("scenes") or [{"nodes": list(range(len(nodes)))}]
+    roots = scenes[js.get("scene", 0)].get("nodes", [])
+    parts = []
+    stack = [(i, np.eye(4), "") for i in reversed(roots)]
+    guard = 0
+    while stack:
+        guard += 1
+        if guard > 50000000:
+            raise GlbError("The scene graph is too large or contains a loop.")
+        index, parent, parent_name = stack.pop()
+        node = nodes[index]
+        world = parent @ _node_matrix(node)
+        name = node.get("name") or parent_name
+        if "mesh" in node:
+            mesh = js["meshes"][node["mesh"]]
+            for pi, prim in enumerate(mesh.get("primitives", [])):
+                attrs = prim.get("attributes", {})
+                if prim.get("mode", 4) != 4 or "POSITION" not in attrs:
+                    continue
+                if "indices" in prim:
+                    tris = js["accessors"][prim["indices"]]["count"] // 3
+                else:
+                    tris = js["accessors"][attrs["POSITION"]]["count"] // 3
+                if tris <= 0:
+                    continue
+                parts.append({
+                    "name": name or mesh.get("name") or "Part",
+                    "world": world, "mesh": node["mesh"], "prim": pi,
+                    "material": prim.get("material"), "tris": tris})
+        for child in reversed(node.get("children", [])):
+            stack.append((child, world, name))
+    return parts
+
+
+def material_colors(js):
+    colors = []
+    for material in js.get("materials", []):
+        factor = material.get("pbrMetallicRoughness", {}).get(
+            "baseColorFactor", [0.8, 0.8, 0.8, 1.0])
+        factor = [float(c) for c in factor][:4]
+        factor += [1.0] * (4 - len(factor))
+        colors.append(tuple(factor))
+    return colors
+
+
+def part_triangles(js, buf, part, matrix, cache):
+    """World-space triangles (T,3,3 float32) of one part; `matrix` already
+    includes the unit scale."""
+    key = (part["mesh"], part["prim"])
+    entry = cache.get(key)
+    if entry is None:
+        prim = js["meshes"][part["mesh"]]["primitives"][part["prim"]]
+        pos = read_accessor(js, buf, prim["attributes"]["POSITION"])
+        if "indices" in prim:
+            idx = read_accessor(js, buf, prim["indices"])
+        else:
+            idx = np.arange(len(pos), dtype=np.uint32)
+        idx = idx[: len(idx) // 3 * 3].reshape(-1, 3)
+        if len(idx) and int(idx.max()) >= len(pos):
+            raise GlbError("A mesh refers to a vertex that does not exist.")
+        entry = cache[key] = (pos, idx)
+    pos, idx = entry
+    points = (pos.astype(np.float64) @ matrix[:3, :3].T
+              + matrix[:3, 3]).astype(np.float32)
+    tris = points[idx]
+    if np.linalg.det(matrix[:3, :3]) < 0:        # mirrored part: keep normals out
+        tris = tris[:, [0, 2, 1], :]
+    return tris
+
+
+# --- building FreeCAD meshes through a binary STL -----------------------------
+_STL_DTYPE = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("a", "<u2")])
+
+
+class _StlSink:
+    """Streams triangles into a binary STL (FreeCAD reads it in C++, fast)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.count = 0
+        self._fh = open(path, "wb")
+        self._fh.write(b"\0" * 84)
+
+    def add(self, tris, chunk=1000000):
+        for start in range(0, len(tris), chunk):
+            part = tris[start:start + chunk]
+            rec = np.zeros(len(part), dtype=_STL_DTYPE)
+            rec["v"] = part
+            rec.tofile(self._fh)
+            self.count += len(part)
+
+    def close(self):
+        self._fh.seek(80)
+        self._fh.write(struct.pack("<I", self.count))
+        self._fh.close()
+
+
+def _add_mesh_object(doc, group, label, mesh, rgba):
+    obj = doc.addObject("Mesh::Feature", "JTPart")
+    obj.Label = label
+    obj.Mesh = mesh
+    group.addObject(obj)
+    view = getattr(obj, "ViewObject", None)       # None without the GUI
+    if view is not None and rgba is not None:
+        try:
+            view.ShapeColor = (rgba[0], rgba[1], rgba[2])
+        except Exception:
+            pass
+        try:
+            if rgba[3] < 0.999:
+                view.Transparency = int(round((1.0 - rgba[3]) * 100))
+        except Exception:
+            pass
+    return obj
+
+
+def import_glb_as_meshes(glb_path, doc, label, unit_mm=1.0, mode="auto",
+                         progress=None, confirm_large=None):
+    """Read a GLB and create Mesh::Feature objects (inside one group).
+
+    mode: "auto", "parts" (one object per part) or "color" (merged by color).
+    progress(fraction, text) -> False cancels.  confirm_large(parts, tris)
+    -> False cancels.  Returns a summary dict.
+    """
+    import Mesh
+    started = time.time()
+    js, buf = read_glb(glb_path)
+    parts = plan_import(js)
+    if not parts:
+        raise GlbError("The GLB file contains no triangle meshes.")
+    total = sum(p["tris"] for p in parts)
+    if confirm_large and total > LARGE_TRIANGLE_COUNT \
+            and not confirm_large(len(parts), total):
+        raise ImportCancelled()
+    if mode == "auto":
+        mode = "parts" if len(parts) <= PART_LIMIT else "color"
+
+    colors = material_colors(js)
+    default_color = (0.8, 0.8, 0.8, 1.0)
+
+    def color_of(material):
+        if material is not None and 0 <= material < len(colors):
+            return colors[material]
+        return default_color
+
+    scale = np.diag([unit_mm, unit_mm, unit_mm, 1.0])
+    cache = {}
+    created = []
+    group = doc.addObject("App::DocumentObjectGroup", "JT_Import")
+    group.Label = label
+    tmp_dir = tempfile.mkdtemp(prefix="jt_mesh_")
+    stl_path = os.path.join(tmp_dir, "part.stl")
+    done = 0
+
+    def discard():
+        for obj in created + [group]:
+            try:
+                doc.removeObject(obj.Name)
+            except Exception:
+                pass
+
+    def tick():
+        if progress and not progress(done / float(len(parts)),
+                                     "Building meshes: part %d of %d"
+                                     % (min(done + 1, len(parts)), len(parts))):
+            raise ImportCancelled()
+
+    try:
+        if mode == "parts":
+            for part in parts:
+                tick()
+                sink = _StlSink(stl_path)
+                sink.add(part_triangles(js, buf, part, scale @ part["world"], cache))
+                sink.close()
+                if sink.count:
+                    created.append(_add_mesh_object(
+                        doc, group, part["name"], Mesh.Mesh(stl_path),
+                        color_of(part["material"])))
+                done += 1
+        else:
+            by_material = {}
+            for part in parts:
+                by_material.setdefault(part["material"], []).append(part)
+            for material, plist in by_material.items():
+                sink = _StlSink(stl_path)
+                for part in plist:
+                    tick()
+                    sink.add(part_triangles(js, buf, part, scale @ part["world"], cache))
+                    done += 1
+                sink.close()
+                rgba = color_of(material)
+                name = "Color %02x%02x%02x" % tuple(int(round(c * 255)) for c in rgba[:3])
+                if material is not None and 0 <= material < len(js.get("materials", [])):
+                    name = js["materials"][material].get("name") or name
+                if sink.count:
+                    created.append(_add_mesh_object(
+                        doc, group, "%s (%d parts)" % (name, len(plist)),
+                        Mesh.Mesh(stl_path), rgba))
+    except (KeyError, IndexError, ValueError, TypeError, struct.error) as exc:
+        discard()
+        raise GlbError("The GLB file is damaged or uses a feature this macro "
+                       "does not support (%s: %s)." % (type(exc).__name__, exc))
+    except BaseException:
+        discard()
+        raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    doc.recompute()
+    return {"objects": created, "group": group, "parts": len(parts),
+            "triangles": total, "mode": mode,
+            "seconds": time.time() - started}
+# ==========================================================================
+# END CORE
+# ==========================================================================
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+def _params():
+    return FreeCAD.ParamGet(PARAM_PATH)
+
+
+def _run_dialog(dialog):
+    """exec() on PySide6, exec_() on older PySide2."""
+    runner = getattr(dialog, "exec", None) or dialog.exec_
+    return runner()
+
+
+def _downloads_folder():
+    path = os.path.join(os.path.expanduser("~"), "Downloads")
+    return path if os.path.isdir(path) else os.path.expanduser("~")
+
+
+def _freecad_install_folder():
+    """Folder where jt2glb.exe should go: <FreeCAD>\\bin (fallback: root)."""
+    home = FreeCAD.getHomePath()
+    bin_dir = os.path.join(home, "bin")
+    return os.path.normpath(bin_dir if os.path.isdir(bin_dir) else home)
+
+
+def _candidate_folders():
+    folders = [_freecad_install_folder(), os.path.normpath(FreeCAD.getHomePath())]
+    try:
+        folders.append(os.path.normpath(FreeCAD.getUserMacroDir(True)))
+    except Exception:
+        pass
+    try:
+        folders.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:  # __file__ is not always defined for macros
+        pass
+    unique = []
+    for folder in folders:
+        if folder and folder not in unique:
+            unique.append(folder)
+    return unique
+
+
+def find_converter():
+    """Saved path first, then the FreeCAD folders. Returns a path or None."""
+    saved = _params().GetString("ConverterPath", "")
+    if saved and os.path.isfile(saved):
+        return saved
+    for folder in _candidate_folders():
+        for name in CONVERTER_NAMES:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def validate_converter(path):
+    """True if the program answers --help and mentions the 'convert' command."""
+    try:
+        result = subprocess.run(
+            [path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, timeout=20, creationflags=NO_WINDOW)
+        text = result.stdout.decode("utf-8", errors="replace").lower()
+        return result.returncode == 0 and "convert" in text
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Step 1: converter setup dialog (only shown when no converter is found)
+# --------------------------------------------------------------------------
+class ConverterSetupDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None, allow_skip=False):
+        super().__init__(parent)
+        self.setWindowTitle(MACRO_TITLE + " - converter setup")
+        self.setMinimumWidth(680)
+        self.converter_path = None
+        self.skipped = False
+        self.install_folder = _freecad_install_folder()
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        info = QtWidgets.QLabel()
+        info.setWordWrap(True)
+        info.setTextFormat(QtCore.Qt.RichText)
+        info.setOpenExternalLinks(True)
+        info.setText(self._instructions_html())
+        layout.addWidget(info)
+
+        row = QtWidgets.QHBoxLayout()
+        self.path_edit = QtWidgets.QLineEdit()
+        self.path_edit.setPlaceholderText("Path to the converter program")
+        saved = _params().GetString("ConverterPath", "")
+        if saved:
+            self.path_edit.setText(saved)
+        browse = QtWidgets.QPushButton("Browse...")
+        browse.clicked.connect(lambda checked=False: self._browse())
+        row.addWidget(self.path_edit, 1)
+        row.addWidget(browse)
+        layout.addLayout(row)
+
+        buttons = QtWidgets.QHBoxLayout()
+        if IS_WINDOWS:
+            download = QtWidgets.QPushButton("Open download page")
+            download.clicked.connect(
+                lambda checked=False: webbrowser.open(CONVERTER_DOWNLOAD_URL))
+            folder = QtWidgets.QPushButton("Open FreeCAD folder")
+            folder.clicked.connect(lambda checked=False: self._open_folder())
+            again = QtWidgets.QPushButton("Check again")
+            again.clicked.connect(lambda checked=False: self._check_again())
+            buttons.addWidget(download)
+            buttons.addWidget(folder)
+            buttons.addWidget(again)
+        else:
+            repo = QtWidgets.QPushButton("Open FerroJT on GitHub")
+            repo.clicked.connect(
+                lambda checked=False: webbrowser.open(FERROJT_REPO_URL))
+            buttons.addWidget(repo)
+        buttons.addStretch(1)
+        if allow_skip:
+            skip = QtWidgets.QPushButton("Skip (open GLB files only)")
+            skip.clicked.connect(lambda checked=False: self._skip())
+            buttons.addWidget(skip)
+        use = QtWidgets.QPushButton("Use this converter")
+        use.setDefault(True)
+        use.clicked.connect(lambda checked=False: self._use_path())
+        cancel = QtWidgets.QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(use)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+    def _instructions_html(self):
+        if IS_WINDOWS:
+            macro_dir = ""
+            try:
+                macro_dir = os.path.normpath(FreeCAD.getUserMacroDir(True))
+            except Exception:
+                pass
+            return (
+                "<h3>One-time setup: converter not found</h3>"
+                "<p>This macro needs <b>jt2glb.exe</b> to read JT files.</p>"
+                "<ol>"
+                "<li>Download it from "
+                "<a href=\"%s\">the converter download page on GitHub</a> "
+                "(a GitHub sign-in is not required).</li>"
+                "<li>Copy <b>jt2glb.exe</b> into the FreeCAD installation "
+                "folder:<br><code>%s</code><br>"
+                "Windows may ask for administrator permission. If copying is "
+                "blocked, use your FreeCAD macro folder instead:<br>"
+                "<code>%s</code></li>"
+                "<li>Click <b>Check again</b>. If you saved it somewhere "
+                "else, use <b>Browse...</b> and then <b>Use this "
+                "converter</b>.</li>"
+                "</ol>"
+                % (html.escape(CONVERTER_DOWNLOAD_URL, quote=True),
+                   html.escape(self.install_folder), html.escape(macro_dir)))
+        return (
+            "<h3>One-time setup: converter not found</h3>"
+            "<p>The ready-made download is for Windows only. On Linux and "
+            "macOS please build your own converter with the FerroJT "
+            "command-line tool (needs the Rust toolchain, see "
+            "<a href=\"https://rustup.rs\">rustup.rs</a>):</p>"
+            "<pre>git clone %s\n"
+            "cd FerroJT\n"
+            "cargo build --release -p ferrojt-cli</pre>"
+            "<p>The finished program is <code>target/release/ferrojt</code>. "
+            "Select it below (or copy it under the name <b>jt2glb</b> into "
+            "your FreeCAD macro folder). The macro remembers the path.</p>"
+            % html.escape(FERROJT_REPO_URL))
+
+    def _skip(self):
+        self.skipped = True
+        self.accept()
+
+    def _open_folder(self):
+        try:
+            os.startfile(self.install_folder)  # Windows only
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, MACRO_TITLE, str(exc))
+
+    def _browse(self):
+        start = os.path.dirname(self.path_edit.text().strip()) or _downloads_folder()
+        file_filter = "Programs (*.exe);;All files (*)" if IS_WINDOWS else "All files (*)"
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select the converter program", start, file_filter)
+        if path:
+            self.path_edit.setText(os.path.normpath(path))
+
+    def _check_again(self):
+        found = find_converter()
+        if found:
+            self.converter_path = found
+            self.accept()
+            return
+        QtWidgets.QMessageBox.warning(
+            self, MACRO_TITLE,
+            "The converter was still not found in:\n\n"
+            + "\n".join(_candidate_folders()))
+
+    def _use_path(self):
+        path = self.path_edit.text().strip().strip('"')
+        if not path or not os.path.isfile(path):
+            QtWidgets.QMessageBox.warning(
+                self, MACRO_TITLE, "Please select the converter program first.")
+            return
+        if not IS_WINDOWS and not os.access(path, os.X_OK):
+            QtWidgets.QMessageBox.warning(
+                self, MACRO_TITLE,
+                "This file is not executable. Try:  chmod +x \"%s\"" % path)
+            return
+        if not validate_converter(path):
+            QtWidgets.QMessageBox.warning(
+                self, MACRO_TITLE,
+                "This program did not answer like the FerroJT converter "
+                "(running it with --help should list a 'convert' command).")
+            return
+        _params().SetString("ConverterPath", path)
+        self.converter_path = path
+        self.accept()
+
+
+def ensure_converter(allow_skip=True):
+    """Returns (converter_path, skipped).
+
+    (None, False) means the user cancelled; (None, True) means "skip - GLB
+    files only".
+    """
+    path = find_converter()
+    if path:
+        return path, False
+    dialog = ConverterSetupDialog(allow_skip=allow_skip)
+    _run_dialog(dialog)
+    return dialog.converter_path, dialog.skipped
+
+
+# --------------------------------------------------------------------------
+# Getting the model into FreeCAD
+# --------------------------------------------------------------------------
+def _overall_box(objects):
+    box = None
+    for obj in objects:
+        bound = None
+        try:
+            if hasattr(obj, "Mesh"):
+                bound = obj.Mesh.BoundBox
+            elif hasattr(obj, "Shape") and not obj.Shape.isNull():
+                bound = obj.Shape.BoundBox
+        except Exception:
+            bound = None
+        if bound is not None and bound.isValid():
+            if box is None:
+                box = FreeCAD.BoundBox(bound)
+            else:
+                box.add(bound)
+    return box
+
+
+def open_glb_with_freecad_importer(glb_path, doc_name):
+    """Fallback: FreeCAD's own glTF importer (very slow for big models)."""
+    doc = FreeCAD.ActiveDocument
+    if doc is None:
+        doc = FreeCAD.newDocument(doc_name)
+    before = set(obj.Name for obj in doc.Objects)
+    try:
+        FreeCADGui.insert(glb_path, doc.Name)
+    except Exception as first_error:
+        try:
+            import Import
+            Import.insert(glb_path, doc.Name)
+        except Exception as second_error:
+            raise RuntimeError(
+                "FreeCAD could not import the GLB file.\n\n"
+                "GLB import needs FreeCAD 1.0 or newer.\n\n"
+                "Details: %s | %s" % (first_error, second_error))
+    doc.recompute()
+    return doc, [o for o in doc.Objects if o.Name not in before]
+
+
+def _progress_dialog():
+    dialog = QtWidgets.QProgressDialog("Reading GLB file...", "Cancel", 0, 100)
+    dialog.setWindowTitle(MACRO_TITLE)
+    dialog.setWindowModality(QtCore.Qt.WindowModal)
+    dialog.setMinimumDuration(0)
+    dialog.setAutoClose(False)
+    dialog.setAutoReset(False)
+    dialog.setValue(0)
+    return dialog
+
+
+def run_import(glb_path, stem, unit_mm, unit_note, mode):
+    """Import with the fast mesh path; show progress and a result message."""
+    doc = FreeCAD.ActiveDocument
+    if doc is None:
+        doc = FreeCAD.newDocument(stem)
+    dialog = _progress_dialog()
+
+    def progress(fraction, text):
+        dialog.setValue(int(fraction * 100))
+        dialog.setLabelText(text)
+        QtWidgets.QApplication.processEvents()
+        return not dialog.wasCanceled()
+
+    def confirm_large(parts, triangles):
+        answer = QtWidgets.QMessageBox.question(
+            None, MACRO_TITLE,
+            "This model has %d parts and %.1f million triangles.\n\n"
+            "Importing it needs a lot of memory and FreeCAD may become slow. "
+            "Continue?" % (parts, triangles / 1.0e6),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No)
+        return answer == QtWidgets.QMessageBox.Yes
+
+    try:
+        summary = import_glb_as_meshes(
+            glb_path, doc, stem, unit_mm=unit_mm, mode=mode,
+            progress=progress, confirm_large=confirm_large)
+    finally:
+        dialog.close()
+
+    try:
+        FreeCADGui.SendMsgToActiveView("ViewFit")
+    except Exception:
+        pass
+    message = ("Imported %d mesh object(s) (%s) with %.1f million triangles "
+               "into \"%s\" in %.1f s.\nUnits: %s."
+               % (len(summary["objects"]),
+                  "one per part" if summary["mode"] == "parts" else "merged by color",
+                  summary["triangles"] / 1.0e6, doc.Label,
+                  summary["seconds"], unit_note))
+    box = _overall_box(summary["objects"])
+    if box is not None:
+        message += (
+            "\n\nOverall size: %.1f x %.1f x %.1f mm\n"
+            "Please compare this with a dimension you know. If it is wrong "
+            "by a fixed factor, run the macro again and choose the correct "
+            "model units."
+            % (box.XLength, box.YLength, box.ZLength))
+    return message
+
+
+# --------------------------------------------------------------------------
+# Steps 2-4: main dialog (browse -> convert -> save? -> import)
+# --------------------------------------------------------------------------
+UNIT_CHOICES = [
+    ("Automatic (JT: read from the file; GLB: metres)", "auto"),
+    ("Millimetres", "millimeter"),
+    ("Centimetres", "centimeter"),
+    ("Metres", "meter"),
+    ("Inches", "inch"),
+    ("Feet", "foot"),
+]
+MODE_CHOICES = [
+    ("Automatic (separate parts, or merged by color for big assemblies)", "auto"),
+    ("One object per part (selectable, slower for big assemblies)", "parts"),
+    ("Merged by color (fastest, few objects)", "color"),
+]
+
+
+class JtImportDialog(QtWidgets.QDialog):
+    def __init__(self, converter, parent=None):
+        super().__init__(parent)
+        self.converter = converter
+        self.jt_path = None
+        self.tmp_dir = None
+        self.proc = None
+        self.proc_unit = None
+        self.log_handle = None
+        self.unit_handle = None
+        self.log_path = None
+        self.unit_path = None
+        self.glb_tmp_path = None
+
+        self.setWindowTitle(MACRO_TITLE)
+        self.setMinimumWidth(640)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.converter_label = QtWidgets.QLabel()
+        self.converter_label.setTextFormat(QtCore.Qt.RichText)
+        self.converter_label.setWordWrap(True)
+        layout.addWidget(self.converter_label)
+        self._update_converter_label()
+
+        layout.addWidget(QtWidgets.QLabel(
+            "1. Choose the JT file (or an existing GLB file) to open:"))
+        row = QtWidgets.QHBoxLayout()
+        self.jt_edit = QtWidgets.QLineEdit()
+        self.jt_edit.setReadOnly(True)
+        self.jt_edit.setPlaceholderText("No file selected")
+        self.browse_button = QtWidgets.QPushButton("Browse...")
+        self.browse_button.clicked.connect(lambda checked=False: self._browse())
+        row.addWidget(self.jt_edit, 1)
+        row.addWidget(self.browse_button)
+        layout.addLayout(row)
+
+        form = QtWidgets.QFormLayout()
+        self.unit_combo = QtWidgets.QComboBox()
+        for text, data in UNIT_CHOICES:
+            self.unit_combo.addItem(text, data)
+        self.mode_combo = QtWidgets.QComboBox()
+        for text, data in MODE_CHOICES:
+            self.mode_combo.addItem(text, data)
+        self._restore_choice(self.unit_combo, "UnitChoice")
+        self._restore_choice(self.mode_combo, "ImportMode")
+        form.addRow("Model units:", self.unit_combo)
+        form.addRow("Import as:", self.mode_combo)
+        layout.addLayout(form)
+
+        self.step2_label = QtWidgets.QLabel("2. Convert it:")
+        layout.addWidget(self.step2_label)
+        self.convert_button = QtWidgets.QPushButton("Convert to GLB")
+        self.convert_button.setEnabled(False)
+        self.convert_button.setDefault(True)
+        self.convert_button.clicked.connect(lambda checked=False: self._convert())
+        layout.addWidget(self.convert_button)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 0)  # busy indicator
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.reject)
+        bottom = QtWidgets.QHBoxLayout()
+        bottom.addStretch(1)
+        bottom.addWidget(close)
+        layout.addLayout(bottom)
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(150)
+        self.timer.timeout.connect(self._poll)
+
+    @staticmethod
+    def _restore_choice(combo, key):
+        saved = _params().GetString(key, "")
+        for i in range(combo.count()):
+            if combo.itemData(i) == saved:
+                combo.setCurrentIndex(i)
+                return
+
+    def _update_converter_label(self):
+        if self.converter:
+            text = "Converter: <code>%s</code>" % html.escape(self.converter)
+        else:
+            text = ("Converter: not set up (only needed for JT files - GLB "
+                    "files can be imported without it)")
+        self.converter_label.setText(text)
+
+    def _is_glb(self):
+        return bool(self.jt_path) and self.jt_path.lower().endswith(".glb")
+
+    def _update_mode_texts(self):
+        if self._is_glb():
+            self.convert_button.setText("Import GLB")
+            self.step2_label.setText("2. Import it (a GLB file needs no conversion):")
+            self.status.setText("Ready. Press \"Import GLB\".")
+        else:
+            self.convert_button.setText("Convert to GLB")
+            self.step2_label.setText("2. Convert it:")
+            self.status.setText("Ready. Press \"Convert to GLB\".")
+
+    # ---- step 2: choose JT or GLB file ------------------------------------
+    def _browse(self):
+        start = _params().GetString("LastJtFolder", "") or os.path.expanduser("~")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select a JT or GLB file", start,
+            "JT or GLB files (*.jt *.glb);;JT files (*.jt);;"
+            "GLB files (*.glb);;All files (*)")
+        if not path:
+            return
+        self.jt_path = os.path.normpath(path)
+        self.jt_edit.setText(self.jt_path)
+        self.convert_button.setEnabled(True)
+        self._update_mode_texts()
+        _params().SetString("LastJtFolder", os.path.dirname(self.jt_path))
+
+    # ---- step 3: convert (JT) or import directly (GLB) ------------------------
+    def _import_glb_directly(self):
+        _params().SetString("UnitChoice", self.unit_combo.currentData() or "auto")
+        _params().SetString("ImportMode", self.mode_combo.currentData() or "auto")
+        stem = os.path.splitext(os.path.basename(self.jt_path))[0]
+        unit_mm, unit_note = self._resolve_units_glb(self.jt_path)
+        mode = self.mode_combo.currentData() or "auto"
+        self.accept()  # close this dialog, then import
+        self._finish_import(self.jt_path, stem, unit_mm, unit_note, mode, None)
+
+    def _convert(self):
+        if not self.jt_path or not os.path.isfile(self.jt_path):
+            self.status.setText("Please select an existing JT or GLB file.")
+            return
+        if self._is_glb():
+            self._import_glb_directly()
+            return
+        if not self.converter:                      # skipped at start-up
+            path, _skipped = ensure_converter(allow_skip=False)
+            if not path:
+                self.status.setText(
+                    "A converter is needed for JT files. Press the button "
+                    "again to set it up, or choose a GLB file.")
+                return
+            self.converter = path
+            self._update_converter_label()
+        self._cleanup_temp()
+        _params().SetString("UnitChoice", self.unit_combo.currentData() or "auto")
+        _params().SetString("ImportMode", self.mode_combo.currentData() or "auto")
+
+        self.tmp_dir = tempfile.mkdtemp(prefix="jt2glb_")
+        stem = os.path.splitext(os.path.basename(self.jt_path))[0]
+        self.glb_tmp_path = os.path.join(self.tmp_dir, stem + ".glb")
+        self.log_path = os.path.join(self.tmp_dir, "converter.log")
+        self.unit_path = os.path.join(self.tmp_dir, "inspect.json")
+
+        command = [self.converter, "convert", self.jt_path,
+                   "-o", self.glb_tmp_path]
+        try:
+            self.log_handle = open(self.log_path, "wb")
+            self.proc = subprocess.Popen(
+                command, stdout=self.log_handle, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            if self.unit_combo.currentData() == "auto":
+                # Runs alongside the conversion; only its last bytes are read.
+                self.unit_handle = open(self.unit_path, "wb")
+                self.proc_unit = subprocess.Popen(
+                    [self.converter, "inspect", self.jt_path],
+                    stdout=self.unit_handle, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except Exception as exc:
+            self._kill_processes()
+            self.status.setText("Could not start the converter: %s" % exc)
+            self._cleanup_temp()
+            return
+
+        self.convert_button.setEnabled(False)
+        self.browse_button.setEnabled(False)
+        self.progress.setVisible(True)
+        self.status.setText("Converting... large files can take a while.")
+        self.timer.start()
+
+    def _poll(self):
+        if self.proc is None or self.proc.poll() is None:
+            return
+        if self.proc_unit is not None and self.proc_unit.poll() is None:
+            return
+        self.timer.stop()
+        self._close_handles()
+        return_code = self.proc.returncode
+        self.proc = None
+        self.progress.setVisible(False)
+        self.browse_button.setEnabled(True)
+        self.convert_button.setEnabled(True)
+
+        produced = (os.path.isfile(self.glb_tmp_path)
+                    and os.path.getsize(self.glb_tmp_path) > 0)
+        if return_code != 0 or not produced:
+            tail = self._read_log_tail()
+            self.status.setText("Conversion failed.")
+            QtWidgets.QMessageBox.critical(
+                self, MACRO_TITLE,
+                "The converter failed (exit code %s).\n\n%s"
+                % (return_code, tail or "(no message)"))
+            self._cleanup_temp()
+            return
+        self.status.setText("Conversion finished.")
+        self._after_conversion()
+
+    # ---- units -------------------------------------------------------------
+    def _resolve_units(self):
+        """Returns (mm_per_unit, explanation text)."""
+        choice = self.unit_combo.currentData() or "auto"
+        if choice != "auto":
+            return UNIT_TO_MM[choice], "%s (chosen by you)" % choice
+        name = None
+        if self.proc_unit is not None and self.proc_unit.returncode == 0:
+            try:
+                name = read_unit_from_inspect(self.unit_path)
+            except Exception:
+                name = None
+        factor = unit_factor(name)
+        if factor is None:
+            return 1.0, ("millimeter (the unit could not be read from the "
+                         "JT file, so millimetres were assumed)")
+        return factor, "%s (read from the JT file)" % name
+
+    def _resolve_units_glb(self, glb_path):
+        """Units for a GLB opened directly. Returns (mm_per_unit, text)."""
+        choice = self.unit_combo.currentData() or "auto"
+        if choice != "auto":
+            return UNIT_TO_MM[choice], "%s (chosen by you)" % choice
+        generator = str(read_glb_asset(glb_path).get("generator", ""))
+        if generator.lower().startswith("ferrojt"):
+            return 1.0, ("millimeter (assumed: GLB files made by FerroJT do "
+                         "not store their unit - choose another unit if the "
+                         "size below is wrong)")
+        return 1000.0, "meter (the glTF standard unit)"
+
+    # ---- step 4: save copy? then import --------------------------------------
+    def _after_conversion(self):
+        stem = os.path.splitext(os.path.basename(self.jt_path))[0]
+        final_path = self.glb_tmp_path
+        saved_to = None
+
+        answer = QtWidgets.QMessageBox.question(
+            self, MACRO_TITLE,
+            "Conversion finished.\n\n"
+            "Do you want to save the GLB file? (default folder: Downloads, "
+            "you can rename it)\n\n"
+            "Yes - choose name and location, save, then import it\n"
+            "No - import it directly; no copy is kept",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.Yes)
+
+        if answer == QtWidgets.QMessageBox.Yes:
+            target, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self, "Save GLB file",
+                os.path.join(_downloads_folder(), stem + ".glb"),
+                "GLB files (*.glb)")
+            if target:
+                if not target.lower().endswith(".glb"):
+                    target += ".glb"
+                try:
+                    shutil.copy2(self.glb_tmp_path, target)
+                    final_path = target
+                    saved_to = target
+                except OSError as exc:
+                    QtWidgets.QMessageBox.warning(
+                        self, MACRO_TITLE,
+                        "Could not save the file:\n%s\n\nIt will be imported "
+                        "without saving." % exc)
+            else:
+                self.status.setText("Saving cancelled - importing without saving.")
+
+        unit_mm, unit_note = self._resolve_units()
+        mode = self.mode_combo.currentData() or "auto"
+
+        self.accept()  # close this dialog, then import
+        self._finish_import(final_path, stem, unit_mm, unit_note, mode, saved_to)
+
+    def _finish_import(self, final_path, stem, unit_mm, unit_note, mode, saved_to):
+        """Run the mesh import and report; offer FreeCAD's importer if it fails."""
+        try:
+            message = run_import(final_path, stem, unit_mm, unit_note, mode)
+            if saved_to:
+                message += "\n\nGLB saved to:\n%s" % saved_to
+            QtWidgets.QMessageBox.information(None, MACRO_TITLE, message)
+        except ImportCancelled:
+            QtWidgets.QMessageBox.information(
+                None, MACRO_TITLE, "Import cancelled. Nothing was added.")
+        except Exception as exc:
+            answer = QtWidgets.QMessageBox.question(
+                None, MACRO_TITLE,
+                "The fast mesh import failed:\n\n%s\n\n"
+                "Try FreeCAD's built-in glTF importer instead? "
+                "(It can take very long for large models.)" % exc,
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No)
+            if answer == QtWidgets.QMessageBox.Yes:
+                try:
+                    doc, new_objects = open_glb_with_freecad_importer(final_path, stem)
+                    QtWidgets.QMessageBox.information(
+                        None, MACRO_TITLE,
+                        "Imported %d object(s) with FreeCAD's glTF importer."
+                        % len(new_objects) if new_objects else
+                        "FreeCAD's importer created no objects from this file.")
+                except Exception as exc2:
+                    QtWidgets.QMessageBox.critical(None, MACRO_TITLE, str(exc2))
+        finally:
+            self._cleanup_temp()
+
+    # ---- housekeeping ----------------------------------------------------
+    def _close_handles(self):
+        for attr in ("log_handle", "unit_handle"):
+            handle = getattr(self, attr)
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _kill_processes(self):
+        for attr in ("proc", "proc_unit"):
+            proc = getattr(self, attr)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        self._close_handles()
+
+    def _read_log_tail(self, limit=1500):
+        try:
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()[-limit:].strip()
+        except Exception:
+            return ""
+
+    def _cleanup_temp(self):
+        self._close_handles()
+        if self.tmp_dir:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+            self.tmp_dir = None
+
+    def reject(self):
+        self.timer.stop()
+        self._kill_processes()
+        self._cleanup_temp()
+        super().reject()
+
+
+# --------------------------------------------------------------------------
+def main():
+    converter, skipped = ensure_converter()
+    if converter is None and not skipped:
+        return                                      # cancelled
+    dialog = JtImportDialog(converter)              # converter may be None
+    _run_dialog(dialog)
+
+
+main()
